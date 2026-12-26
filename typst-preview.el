@@ -269,11 +269,17 @@ open a default browser window."
       (remove-function (process-filter (typst-preview--master-process typst-preview--local-master)) #'typst-preview--find-server-filter)
       
       ;; connect to typst-preview socket
-      (setf (typst-preview--master-socket typst-preview--local-master)
-	    (websocket-open (concat "ws://" (typst-preview--master-control-host typst-preview--local-master))
-			    :custom-header-alist '(("origin" . "vscode-webview://emacs"))
-			    :on-message (lambda (socket frame) (typst-preview--parse-message socket frame))
-			    :on-close (lambda (_) (message "Typst-preview-mode websocket closed."))))
+      (let ((socket
+	     (websocket-open
+	      (concat "ws://" (typst-preview--master-control-host
+			       typst-preview--local-master))
+	      :custom-header-alist '(("origin" . "vscode-webview://emacs"))
+	      :on-message #'typst-preview--parse-message
+	      :on-close (lambda (_) (message "Typst-preview-mode websocket closed.")))))
+	(setf (typst-preview--master-socket typst-preview--local-master) socket
+	      ;; make websocket remember master so it can sync more easily.
+	      (websocket-client-data socket) typst-preview--local-master))
+
       (setf (typst-preview--master-children typst-preview--local-master) (list (file-truename buffer-file-name)))
       (push typst-preview--local-master typst-preview--active-masters))
 
@@ -339,15 +345,29 @@ open a default browser window."
     (websocket-send-text (typst-preview--master-socket typst-preview--local-master) msg)
     (message "Sending position to typst-preview server")))
 
+(defun typst-preview--sync-memory (sock)
+  "Synchronise open buffers belonging to preview attached to websocket SOCK."
+  (let* ((master (websocket-client-data sock))
+	 (files (cl-loop for file in (typst-preview--master-children master)
+			 for buf = (find-buffer-visiting file)
+			 when buf ; Files not in open buffers don't need syncing!
+			 collect (cons file
+				       (with-current-buffer buf
+					 (typst-preview--stringify-buffer)))))
+	 ;; Define new null so '() is encoded as {} below.
+	 (json-null :null)
+	 (msg (json-encode `(("event" . "syncMemoryFiles")
+			     ("files" . ,files)))))
+    (websocket-send-text sock msg)))
+
 (defun typst-preview-sync-memory ()
-  "Sync typst-preview memory."
+  "Synchronise memory files of preview process active in current buffer."
   (interactive)
-  (let ((msg (json-encode `(("event" . "syncMemoryFiles")
-			    ("files"  (,(file-truename buffer-file-name)
-				       . ,(typst-preview--stringify-buffer)))))))
-    (websocket-send-text (typst-preview--master-socket typst-preview--local-master) msg)
-    ;; (message "syncing memory files")
-    ))
+  (if-let* ((master typst-preview--local-master)
+	    (sock (typst-preview--master-socket master))
+	    (websocket-openp sock))
+      (typst-preview--sync-memory sock)
+    (user-error "No active typst preview in current buffer.")))
 
 
 ;;;###autoload
@@ -398,17 +418,13 @@ open a default browser window."
        (if (string= "CompileError" (gethash "kind" msg))
 	   (message "Compile error")))
       ("syncEditorChanges"
-       (typst-preview-sync-memory)))))
+       (typst-preview--sync-memory sock)))))
 
 (defun typst-preview--editor-scroll-to (sock msg)
   "Helper function for receving scroll message MSG from server SOCK."
   (let ((file-name (gethash "filepath" msg))
 	(position (gethash "start" msg))
-	(master
-	 (car (cl-remove-if-not
-	       (lambda (master)
-		 (eq sock
-		     (typst-preview--master-socket master))) typst-preview--active-masters))))
+	(master (websocket-client-data sock)))
     (typst-preview--goto-file-position file-name position)
     (when (and typst-preview-start-subfile-preview-automatically
 	     (not (equal typst-preview--local-master master)))

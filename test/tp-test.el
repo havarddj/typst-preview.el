@@ -71,3 +71,31 @@
 	(typst-preview-stop)
 	(should (not typst-preview--local-master))
 	(kill-buffer (get-file-buffer test-file)))))
+
+(ert-deftest sync-from-unrelated-buffer ()
+  ;; Regression test for Issue #26 on GitHub.
+  (let* ((file (make-temp-name "/tmp/preview-"))
+	 (master (make-typst-preview--master
+		  :children (list file)))
+	 (sock (websocket-inner-create
+		:url "ws://localhost"
+		:conn nil
+		:client-data master))
+	 (frame (make-websocket-frame
+		 :opcode 'text
+		 :payload "{\"event\":\"syncEditorChanges\"}"))
+	 reply)
+    (with-temp-buffer
+      (let ((buffer-file-name file))
+        (insert "unsaved")
+        (cl-letf (((symbol-function 'websocket-send-text)
+                   (lambda (socket text)
+                     (should (eq socket sock))
+                     (setq reply (json-parse-string text)))))
+          (with-temp-buffer
+            (typst-preview--parse-message sock frame)))))
+    (should (hash-table-p reply))
+    (should (equal (gethash "event" reply) "syncMemoryFiles"))
+    (should (hash-table-p (gethash "files" reply)))
+    (should (equal (gethash file (gethash "files" reply))
+		   "unsaved"))))
